@@ -11,13 +11,18 @@ setup() {
     # Create mock SSH script that executes the remote command locally.
     # Real SSH runs its last argument as a command on the remote host.
     # buildTransferCommand always passes the dolt transfer invocation as
-    # the final argument, so we just exec that.  All args are logged so
-    # tests can verify user@host, -p port, etc.
+    # the final argument, so we just run that.  All args are logged so
+    # tests can verify user@host, -p port, etc.  Stderr is copied to a log
+    # through a pipeline rather than exec with process substitution, which
+    # on Windows can exit before the remote error reaches dolt.
     cat > "$BATS_TEST_TMPDIR/mock_ssh" <<'EOF'
 #!/bin/bash
+# Fail if the command fails, not just tee.
+set -o pipefail
 echo "$@" >> "$BATS_TEST_TMPDIR/mock_ssh.log"
 COMMAND="${@: -1}"
-exec $COMMAND 2> >(tee -a "$BATS_TEST_TMPDIR/transfer_stderr.log" >&2)
+# stdout carries the transfer data, so it bypasses the pipe on fd 3; only stderr goes through tee.
+{ $COMMAND 2>&1 1>&3 3>&- | tee -a "$BATS_TEST_TMPDIR/transfer_stderr.log" >&2; } 3>&1
 EOF
     chmod +x "$BATS_TEST_TMPDIR/mock_ssh"
 
@@ -339,21 +344,22 @@ EOF
     dolt commit -m "test"
 
     # Create a mock SSH that logs the remote command and rewrites the
-    # custom dolt path back to the real binary so it can actually execute.
-    export REAL_DOLT_BIN="$(command -v dolt)"
-    [ -n "$REAL_DOLT_BIN" ]
-
+    # custom dolt path to the dolt on PATH so it can actually execute.
     cat > "$BATS_TEST_TMPDIR/mock_ssh_exec" <<'MOCK'
 #!/bin/bash
 COMMAND="${@: -1}"
 echo "$COMMAND" >> "$BATS_TEST_TMPDIR/exec_path.log"
-COMMAND=$(echo "$COMMAND" | sed "s|/nonsense/path/to/dolt|$REAL_DOLT_BIN|")
+COMMAND=$(echo "$COMMAND" | sed "s|/nonsense/path/to/dolt|dolt|")
 exec $COMMAND
 MOCK
     chmod +x "$BATS_TEST_TMPDIR/mock_ssh_exec"
 
     export DOLT_SSH_COMMAND="$(scriptcommand "$BATS_TEST_TMPDIR/mock_ssh_exec")"
     export DOLT_SSH_EXEC_PATH="/nonsense/path/to/dolt"
+    # Git Bash would otherwise rewrite this to C:/Program Files/Git/nonsense/... when starting dolt.exe.
+    if [ "$IS_WINDOWS" == true ]; then
+        export MSYS2_ENV_CONV_EXCL="DOLT_SSH_EXEC_PATH"
+    fi
 
     cd ..
     run dolt clone "ssh://localhost$BATS_TEST_TMPDIR/repo_exec_path" repo_exec_clone
@@ -564,7 +570,7 @@ MOCK
     dolt add .
     dolt commit -m "initial bare test"
 
-    dolt backup add bac1 "file://$BATS_TEST_TMPDIR/bare_backup"
+    dolt backup add bac1 "$(fileurl "$BATS_TEST_TMPDIR/bare_backup")"
     dolt backup sync bac1
 
     cd "$BATS_TEST_TMPDIR"
@@ -591,7 +597,7 @@ MOCK
     dolt add .
     dolt commit -m "initial"
 
-    dolt backup add bac1 "file://$BATS_TEST_TMPDIR/bare_pull_backup"
+    dolt backup add bac1 "$(fileurl "$BATS_TEST_TMPDIR/bare_pull_backup")"
     dolt backup sync bac1
 
     cd "$BATS_TEST_TMPDIR"
@@ -623,7 +629,7 @@ MOCK
     dolt add .
     dolt commit -m "initial"
 
-    dolt backup add bac1 "file://$BATS_TEST_TMPDIR/bare_push_backup"
+    dolt backup add bac1 "$(fileurl "$BATS_TEST_TMPDIR/bare_push_backup")"
     dolt backup sync bac1
 
     cd "$BATS_TEST_TMPDIR"
@@ -683,7 +689,7 @@ MOCK
 
     # Restore from the bare repository using dolt backup restore.
     cd "$BATS_TEST_TMPDIR"
-    run dolt backup restore "file://$BATS_TEST_TMPDIR/empty_bare_target" bare_restored
+    run dolt backup restore "$(fileurl "$BATS_TEST_TMPDIR/empty_bare_target")" bare_restored
     [ "$status" -eq 0 ]
 
     cd "bare_restored"
