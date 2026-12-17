@@ -15,9 +15,12 @@
 package sqlfmt_test
 
 import (
+	"bytes"
+	"math"
 	"testing"
 
 	"github.com/dolthub/go-mysql-server/sql"
+	gmstypes "github.com/dolthub/go-mysql-server/sql/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -142,6 +145,79 @@ func TestSqlRowAsTupleString(t *testing.T) {
 			assert.Equal(t, test.expected, tuple)
 		})
 	}
+}
+
+func TestSqlRowAsTupleStringEscapesGeometry(t *testing.T) {
+	// See https://github.com/dolthub/dolt/issues/12257
+	pointTi, err := typeinfo.FromSqlType(gmstypes.PointType{})
+	require.NoError(t, err)
+	sch := dtestutils.CreateSchema(
+		schema.Column{Name: "id", Tag: 0, Kind: types.IntKind, IsPartOfPK: true, TypeInfo: typeinfo.Int64Type},
+		schema.Column{Name: "p", Tag: 1, Kind: types.GeometryKind, TypeInfo: pointTi},
+	)
+
+	tests := []struct {
+		name     string
+		bits     uint64
+		expected string
+	}{
+		{
+			name:     "single quote byte in a coordinate",
+			bits:     0x4000002700000000,
+			expected: `(1,'\0\0\0\0` + "\x01\x01" + `\0\0\0\0\0\0\0\'\0\0@\0\0\0\0\0\0\0\0')`,
+		},
+		{
+			name:     "backslash byte in a coordinate",
+			bits:     0x4000005C00000000,
+			expected: `(1,'\0\0\0\0` + "\x01\x01" + `\0\0\0\0\0\0\0\\\0\0@\0\0\0\0\0\0\0\0')`,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			row := sql.Row{int64(1), gmstypes.Point{X: math.Float64frombits(test.bits)}}
+			tuple, err := sqlfmt.SqlRowAsTupleString(sql.NewEmptyContext(), row, sch)
+			require.NoError(t, err)
+			assert.Equal(t, test.expected, tuple)
+		})
+	}
+}
+
+func TestWriteFormattedUserFunction(t *testing.T) {
+	t.Run("compound body with default sql mode", func(t *testing.T) {
+		ctx := sql.NewEmptyContext()
+		var buf bytes.Buffer
+		stmt := "CREATE FUNCTION f(x INT) RETURNS INT DETERMINISTIC BEGIN DECLARE y INT DEFAULT 1; RETURN x + y; END"
+		err := sqlfmt.WriteFormattedUserFunction(ctx, &buf, stmt, "")
+		require.NoError(t, err)
+
+		expected := "delimiter END_FUNCTION\n" + stmt + ";\nEND_FUNCTION\ndelimiter ;\n"
+		assert.Equal(t, expected, buf.String())
+	})
+
+	t.Run("delimiter collision avoids body token", func(t *testing.T) {
+		var buf bytes.Buffer
+		stmt := "CREATE FUNCTION f() RETURNS VARCHAR(32) DETERMINISTIC RETURN 'END_FUNCTION'"
+		err := sqlfmt.WriteRoutineWithDelimiter(&buf, "END_FUNCTION", stmt)
+		require.NoError(t, err)
+
+		expected := "delimiter END_FUNCTION_1\n" + stmt + ";\nEND_FUNCTION_1\ndelimiter ;\n"
+		assert.Equal(t, expected, buf.String())
+	})
+
+	t.Run("non-default sql mode wraps with save and restore", func(t *testing.T) {
+		ctx := sql.NewEmptyContext()
+		var buf bytes.Buffer
+		stmt := `CREATE FUNCTION "f"() RETURNS INT DETERMINISTIC RETURN 1`
+		err := sqlfmt.WriteFormattedUserFunction(ctx, &buf, stmt, "ANSI_QUOTES")
+		require.NoError(t, err)
+
+		expected := "SET @previousSqlMode=@@SQL_MODE;\n" +
+			"SET @@SQL_MODE='ANSI_QUOTES';\n" +
+			"delimiter END_FUNCTION\n" + stmt + ";\nEND_FUNCTION\ndelimiter ;\n" +
+			"SET @@SQL_MODE=@previousSqlMode;\n"
+		assert.Equal(t, expected, buf.String())
+	})
 }
 
 // newGeneratedColSchema returns the schema of a table whose last
