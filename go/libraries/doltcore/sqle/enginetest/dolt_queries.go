@@ -1157,6 +1157,78 @@ var DoltScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		// The left join column's collation differs from that of the first field in its tuple, so comparing with the first
+		// field's collation instead of the join column's gives wrong results.
+		Name: "merge join on a column that is not the first field of the index tuple",
+		SetUpScript: []string{
+			"create table l (id int primary key, a varchar(10) collate utf8mb4_0900_bin, b varchar(10) collate utf8mb4_0900_ai_ci, key ab (a, b))",
+			"create table r (id int primary key, b varchar(10) collate utf8mb4_0900_ai_ci, key b (b))",
+			"insert into l values (1,'x','apple'),(2,'x','BANANA'),(3,'x','cherry'),(4,'x','Date'),(5,'y','apple')",
+			"insert into r values (1,'APPLE'),(2,'banana'),(3,'Cherry'),(4,'elderberry')",
+
+			"create table l_int (id int primary key, a int, b varchar(10) collate utf8mb4_0900_ai_ci, key ab (a, b))",
+			"insert into l_int values (1,1,'apple'),(2,1,'BANANA'),(3,1,'cherry'),(4,1,'Date'),(5,2,'apple')",
+
+			// the first field of a keyless table's value tuple is the row's cardinality
+			"create table l_keyless (b varchar(10) collate utf8mb4_0900_ai_ci, id int, key b (b))",
+			"create table r_keyless (id int, b varchar(10) collate utf8mb4_0900_ai_ci, key b (b))",
+			"insert into l_keyless values ('apple',1),('BANANA',2),('cherry',3),('Date',4)",
+			"insert into r_keyless values (1,'APPLE'),(2,'banana'),(3,'Cherry'),(4,'elderberry')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				// left key, right key
+				Query:    "select /*+ JOIN_ORDER(l, r) MERGE_JOIN(l, r) */ l.id, r.id from l join r on l.b = r.b where l.a = 'x' order by 1",
+				Expected: []sql.Row{{1, 1}, {2, 2}, {3, 3}},
+			},
+			{
+				Query:    "select /*+ JOIN_ORDER(l, r) MERGE_JOIN(l, r) */ l.id, r.id from l left join r on l.b = r.b where l.a = 'x' order by 1",
+				Expected: []sql.Row{{1, 1}, {2, 2}, {3, 3}, {4, nil}},
+			},
+			{
+				Query:    "select /*+ JOIN_ORDER(l_int, r) MERGE_JOIN(l_int, r) */ l_int.id, r.id from l_int join r on l_int.b = r.b where l_int.a = 1 order by 1",
+				Expected: []sql.Row{{1, 1}, {2, 2}, {3, 3}},
+			},
+			{
+				// left key, right value
+				Query:    "select /*+ JOIN_ORDER(l, r_keyless) MERGE_JOIN(l, r_keyless) */ l.id, r_keyless.id from l join r_keyless on l.b = r_keyless.b where l.a = 'x' order by 1",
+				Expected: []sql.Row{{1, 1}, {2, 2}, {3, 3}},
+			},
+			{
+				// left value, right key
+				Query:    "select /*+ JOIN_ORDER(l_keyless, r) MERGE_JOIN(l_keyless, r) */ l_keyless.id, r.id from l_keyless join r on l_keyless.b = r.b order by 1",
+				Expected: []sql.Row{{1, 1}, {2, 2}, {3, 3}},
+			},
+			{
+				// left value, right value
+				Query:    "select /*+ JOIN_ORDER(l_keyless, r_keyless) MERGE_JOIN(l_keyless, r_keyless) */ l_keyless.id, r_keyless.id from l_keyless join r_keyless on l_keyless.b = r_keyless.b order by 1",
+				Expected: []sql.Row{{1, 1}, {2, 2}, {3, 3}},
+			},
+		},
+	},
+	{
+		// The left rows only differ by case, so the right rows matching the first must be reused for the second.
+		Name: "merge join with equivalent left values in a column that is not the first field of the index tuple",
+		SetUpScript: []string{
+			"create table l (id int primary key, a varchar(10) collate utf8mb4_0900_bin, b varchar(10) collate utf8mb4_0900_ai_ci, key ab (a, b))",
+			"create table l_keyless (id int, b varchar(10) collate utf8mb4_0900_ai_ci, key b (b))",
+			"create table r (id int primary key, b varchar(10) collate utf8mb4_0900_ai_ci, key b (b))",
+			"insert into l values (1,'x','apple'),(2,'x','APPLE'),(3,'x','banana')",
+			"insert into l_keyless values (1,'apple'),(2,'APPLE'),(3,'banana')",
+			"insert into r values (1,'apple'),(2,'APPLE'),(3,'Banana')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select /*+ JOIN_ORDER(l, r) MERGE_JOIN(l, r) */ l.id, r.id from l join r on l.b = r.b where l.a = 'x' order by 1, 2",
+				Expected: []sql.Row{{1, 1}, {1, 2}, {2, 1}, {2, 2}, {3, 3}},
+			},
+			{
+				Query:    "select /*+ JOIN_ORDER(l_keyless, r) MERGE_JOIN(l_keyless, r) */ l_keyless.id, r.id from l_keyless join r on l_keyless.b = r.b order by 1, 2",
+				Expected: []sql.Row{{1, 1}, {1, 2}, {2, 1}, {2, 2}, {3, 3}},
+			},
+		},
+	},
+	{
 		Name: "Show create table with various keys and constraints",
 		SetUpScript: []string{
 			"create table t1(a int primary key, b varchar(10) not null default 'abc')",
@@ -5093,6 +5165,145 @@ var DoltResetTestScripts = []queries.ScriptTest{
 			{
 				Query:    "select * from mytable;",
 				Expected: []sql.Row{{1, 10}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/13099
+		// Uses MySQL-specific foreign_key_checks, dolt_ignore, and key_column_usage.referenced_table_name.
+		Dialect: "mysql",
+		Name:    "dolt_reset('--hard') keeps the foreign keys of untracked and ignored tables",
+		SetUpScript: []string{
+			"create table nonlocal_parent (pk int primary key);",
+			"call dolt_commit('-Am', 'create nonlocal parent');",
+			"call dolt_branch('other');",
+			"drop table nonlocal_parent;",
+			"insert into dolt_nonlocal_tables (table_name, target_ref, options) values ('nonlocal_parent', 'other', 'immediate');",
+			"insert into dolt_ignore values ('ignored_%', true);",
+			"create table parent (id int primary key, a int, b int, key ab (a, b));",
+			"insert into parent values (1, 10, 100);",
+			"create table CaseParent (id int primary key);",
+			"insert into CaseParent values (1);",
+			"call dolt_commit('-Am', 'create parent');",
+			"alter table parent rename column id to new_id;",
+			"rename table CaseParent to tmp_case_parent;",
+			"rename table tmp_case_parent to caseparent;",
+			"create table untracked_child (pk int primary key, constraint nonlocal_fk foreign key (pk) references nonlocal_parent (pk));",
+			"create table ignored_child (p int primary key, a int, b int, c int, constraint pk_fk foreign key (p) references parent (new_id), " +
+				"constraint index_fk foreign key (a, b) references parent (a, b), constraint case_fk foreign key (c) references caseparent (id));",
+			"set foreign_key_checks = 0;",
+			"create table unresolved_child (p int primary key, constraint unresolved_fk foreign key (p) references late_parent (pk));",
+			"create table late_parent (pk int primary key);",
+			"set foreign_key_checks = 1;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_reset('--hard');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query: "select constraint_name, column_name, referenced_column_name from information_schema.key_column_usage where referenced_table_name is not null order by 1, 2;",
+				Expected: []sql.Row{
+					{"case_fk", "c", "id"},
+					{"index_fk", "a", "a"},
+					{"index_fk", "b", "b"},
+					{"nonlocal_fk", "pk", "pk"},
+					{"pk_fk", "p", "id"},
+					{"unresolved_fk", "p", "pk"},
+				},
+			},
+			{
+				Query:       "insert into ignored_child values (1, 10, 100, 2);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:    "insert into ignored_child values (1, 10, 100, 1);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:       "insert into ignored_child values (2, 10, 100, 1);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:       "insert into untracked_child values (1);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+		},
+	},
+	{
+		// Uses MySQL-specific prefix/fulltext index syntax and per-table index names.
+		Dialect: "mysql",
+		Name:    "dolt_reset('--hard') drops foreign keys that the reset tables no longer support",
+		SetUpScript: []string{
+			"create table retyped (pk int primary key, v int, key v_idx (v));",
+			"create table reindexed (pk int primary key, v int, w int, key idx (w));",
+			"create table reordered (pk int primary key, a int, b int, key ab (b, a));",
+			"create table prefixed (pk int primary key, v varchar(20), key idx (v(5)));",
+			"create table fulltexted (pk int primary key, v varchar(20), fulltext key idx (v));",
+			"create table tracked (pk int primary key, constraint taken foreign key (pk) references retyped (pk));",
+			"call dolt_commit('-Am', 'create parents');",
+			"alter table tracked drop foreign key taken;",
+			"alter table retyped modify column v bigint;",
+			"alter table reindexed drop index idx, add index idx (v);",
+			"alter table reordered drop index ab, add index ab (a, b);",
+			"alter table prefixed drop index idx, add index idx (v);",
+			"alter table fulltexted drop index idx, add index idx (v);",
+			"create table staged (pk int primary key);",
+			"call dolt_add('staged');",
+			"create table child (pk int primary key, a bigint, b int, c int, oa int, ob int, pv varchar(20), fv varchar(20), " +
+				"constraint taken foreign key (pk) references retyped (pk), foreign key (a) references retyped (v), foreign key (b) references reindexed (v), foreign key (c) references staged (pk), " +
+				"foreign key (oa, ob) references reordered (a, b), foreign key (pv) references prefixed (v), foreign key (fv) references fulltexted (v));",
+			"call dolt_reset('--hard');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select constraint_name, table_name from information_schema.referential_constraints;",
+				Expected: []sql.Row{{"taken", "tracked"}},
+			},
+			{
+				Query:    "insert into child values (1, 2, 3, 4, 5, 6, 'abcdef', 'hello');",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+		},
+	},
+	{
+		// Uses MySQL-specific ALTER TABLE ADD/RENAME INDEX syntax and per-table index names.
+		Dialect: "mysql",
+		Name:    "dolt_reset('--hard') keeps foreign keys that any index of the reset tables supports",
+		SetUpScript: []string{
+			"create table both_orders (pk int primary key, a int, b int, key ab (a, b), key ba (b, a));",
+			"create table one_order (pk int primary key, a int, b int, key ab (a, b));",
+			"create table renamed (pk int primary key, v int, key v_idx (v));",
+			"insert into both_orders values (1, 1, 2);",
+			"insert into renamed values (1, 3);",
+			"call dolt_commit('-Am', 'create parents');",
+			"alter table one_order add index ba (b, a);",
+			"alter table renamed rename index v_idx to a_idx;",
+			"create table child (pk int primary key, b int, a int, v int, constraint kept_order foreign key (b, a) references both_orders (b, a), " +
+				"constraint lost_order foreign key (b, a) references one_order (b, a), constraint kept_rename foreign key (v) references renamed (v));",
+			"call dolt_reset('--hard');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select constraint_name from information_schema.referential_constraints order by 1;",
+				Expected: []sql.Row{{"kept_order"}, {"kept_rename"}},
+			},
+			{
+				Query:    "insert into child values (1, 2, 1, 3);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:       "insert into child values (2, 1, 2, 3);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:       "insert into child values (2, 2, 1, 4);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				// Committing fails if a foreign key uses an index that doesn't exist.
+				Query:            "call dolt_commit('-Am', 'create child');",
+				SkipResultsCheck: true,
 			},
 		},
 	},
